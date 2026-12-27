@@ -8,6 +8,7 @@ type AuthUser = {
   id: string
   role?: string | null
   sellerStatus?: string | null
+  isBanned?: boolean
 }
 
 declare global {
@@ -72,10 +73,18 @@ export async function verifyAuthToken(
       !audience.includes('bechedaw-server')
     ) return null
 
+    if (!ObjectId.isValid(payload.sub)) return null
+    const account = await (await getDatabase()).collection('users').findOne(
+      { _id: new ObjectId(payload.sub) },
+      { projection: { role: 1, sellerStatus: 1, isBanned: 1 } },
+    )
+    if (!account) return null
+
     return {
-      id: payload.sub,
-      role: typeof payload.role === 'string' ? payload.role : null,
-      sellerStatus: typeof payload.sellerStatus === 'string' ? payload.sellerStatus : null,
+      id: String(account._id),
+      role: typeof account.role === 'string' ? account.role : null,
+      sellerStatus: typeof account.sellerStatus === 'string' ? account.sellerStatus : null,
+      isBanned: account.isBanned === true,
     }
   } catch {
     return null
@@ -161,6 +170,7 @@ async function verifySessionCookie(cookieValue: string): Promise<AuthUser | null
       role: typeof user.role === 'string' ? user.role : null,
       sellerStatus:
         typeof user.sellerStatus === 'string' ? user.sellerStatus : null,
+      isBanned: user.isBanned === true,
     }
   } catch {
     return null
@@ -194,6 +204,9 @@ export default function authMiddleware(
         return res
           .status(401)
           .json({ success: false, message: 'Unauthorized' })
+      }
+      if (user.isBanned) {
+        return res.status(403).json({ success: false, message: 'This account is not allowed to access the platform' })
       }
       req.user = user
       next()
