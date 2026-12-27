@@ -27,18 +27,89 @@ router.get('/', async (req, res) => {
       query.status = 'approved';
     }
 
-    // Optional: filter by status query param (for admin or specialized views)
-    const { status } = req.query;
-    if (status && query.sellerId) {
-      // Authenticated users can filter by status if they want
-      query.status = status as string;
+    if (req.query.featured === 'true') {
+      query.isFeatured = true;
     }
 
-    const listings = await db.collection('listings')
-      .find(query)
-      .limit(20)
-      .toArray();
-    return res.json({ success: true, data: { listings } });
+    // ---- Search title and description safely ----
+    const searchValue = (req.query?.search as string) || undefined;
+    if (typeof searchValue === 'string' && searchValue.trim()) {
+      const escapedSearch = searchValue.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const pattern = new RegExp(escapedSearch, 'i');
+      query.$or = [
+        { title: { $regex: pattern } },
+        { description: { $regex: pattern } },
+      ];
+    }
+
+    const categoryId = req.query?.categoryId;
+    if (typeof categoryId === 'string' && categoryId !== 'all') {
+      if (!ObjectId.isValid(categoryId)) {
+        return res.status(400).json({ success: false, message: 'Invalid category id' });
+      }
+      query.categoryId = new ObjectId(categoryId);
+    }
+
+    // ---- New filter: condition ----
+    const conditionValue = req.query?.condition as string | undefined;
+    if (typeof conditionValue === 'string' && conditionValue !== 'any') {
+      const validConditions = ['new', 'like-new', 'used', 'refurbished'];
+      if (validConditions.includes(conditionValue)) {
+        query.condition = conditionValue;
+      }
+    }
+
+    // ---- New filter: location ----
+    const locationValue = req.query?.location as string | undefined;
+    if (typeof locationValue === 'string' && locationValue.trim()) {
+      query.location = { $regex: locationValue.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
+    }
+
+    // ---- New filter: price range ----
+    const minPriceValue = req.query?.minPrice as string | undefined;
+    const maxPriceValue = req.query?.maxPrice as string | undefined;
+    if (typeof minPriceValue === 'string' && !isNaN(Number(minPriceValue)) && Number(minPriceValue) >= 0) {
+      query.price = { ...query.price, $gte: Number(minPriceValue) };
+    }
+    if (typeof maxPriceValue === 'string' && !isNaN(Number(maxPriceValue)) && Number(maxPriceValue) >= 0) {
+      query.price = { ...query.price, $lte: Number(maxPriceValue) };
+    }
+
+    // ---- New filter: sorting ----
+    const sortByValue = req.query?.sortBy as 'createdAt' | 'price' | 'views' | undefined;
+    const sortDirValue = req.query?.sortDir as 'asc' | 'desc' | undefined;
+    const validSortFields = ['createdAt', 'price', 'views'];
+    if (sortByValue && validSortFields.includes(sortByValue)) {
+      const direction = sortDirValue === 'desc' ? -1 : 1;
+      query.__sort = { [sortByValue as string]: direction };
+    } else {
+      delete query.__sort;
+    }
+
+    const pageValue = Number(req.query?.page ?? 1);
+    const limitValue = Number(req.query?.limit ?? 12);
+    const page = Number.isInteger(pageValue) && pageValue > 0 ? pageValue : 1;
+    const limit = Number.isInteger(limitValue) ? Math.min(Math.max(limitValue, 1), 50) : 12;
+    const sort = query.__sort || { createdAt: -1 };
+    delete query.__sort;
+
+    const collection = db.collection('listings');
+    const [listings, total] = await Promise.all([
+      collection
+        .find(query)
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .sort(sort)
+        .toArray(),
+      collection.countDocuments(query),
+    ]);
+    return res.json({
+      success: true,
+      data: {
+        listings,
+        pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
+      },
+    });
   } catch (e) {
     return res.status(500).json({ success: false, message: (e as Error).message });
   }

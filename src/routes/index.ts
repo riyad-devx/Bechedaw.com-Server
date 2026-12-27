@@ -7,7 +7,9 @@ import orderRoute from '../modules/order';
 import paymentRoute from '../modules/payment';
 import reviewRoute from '../modules/review';
 import sellerApplicationRoute from '../modules/seller-application';
+import sellerReviewRoute from '../modules/seller-reviews';
 import adminRoute from '../modules/admin';
+import assistantRoute from '../modules/assistant';
 
 const router = Router();
 
@@ -25,12 +27,14 @@ router.use('/admin', authMiddleware);
 router.use('/listing', optionalAuthMiddleware);
 router.use('/category', categoryRoute);
 router.use('/listing', listingRoute);
+router.use('/assistant', assistantRoute);
 
 router.use('/user', userRoute);
 router.use('/order', orderRoute);
 router.use('/payment', paymentRoute);
 router.use('/review', reviewRoute);
 router.use('/seller-application', sellerApplicationRoute);
+router.use('/seller-reviews', sellerReviewRoute);
 router.use('/admin', adminRoute);
 
 export default router;
