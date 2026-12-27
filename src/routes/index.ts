@@ -1,0 +1,36 @@
+import { Router } from 'express';
+import authMiddleware, { optionalAuthMiddleware } from '../middleware/auth';
+import userRoute from '../modules/user';
+import categoryRoute from '../modules/category';
+import listingRoute from '../modules/listing';
+import orderRoute from '../modules/order';
+import paymentRoute from '../modules/payment';
+import reviewRoute from '../modules/review';
+import sellerApplicationRoute from '../modules/seller-application';
+import adminRoute from '../modules/admin';
+
+const router = Router();
+
+// Apply auth middleware to user and order routes (protects owner operations)
+router.use('/user', authMiddleware);
+router.use('/order', authMiddleware);
+router.use('/payment', authMiddleware);
+router.use('/review', authMiddleware);
+router.use('/seller-application', authMiddleware);
+router.use('/admin', authMiddleware);
+
+// Public routes - no auth required (listing and category are publicly browsable)
+// optionalAuthMiddleware attaches req.user when a seller session exists so
+// sellers can see their own listings (all statuses) while visitors only see approved.
+router.use('/listing', optionalAuthMiddleware);
+router.use('/category', categoryRoute);
+router.use('/listing', listingRoute);
+
+router.use('/user', userRoute);
+router.use('/order', orderRoute);
+router.use('/payment', paymentRoute);
+router.use('/review', reviewRoute);
+router.use('/seller-application', sellerApplicationRoute);
+router.use('/admin', adminRoute);
+
+export default router;
