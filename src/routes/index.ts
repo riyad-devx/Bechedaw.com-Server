@@ -4,7 +4,7 @@ import userRoute from '../modules/user';
 import categoryRoute from '../modules/category';
 import listingRoute from '../modules/listing';
 import orderRoute from '../modules/order';
-import paymentRoute from '../modules/payment';
+import paymentRoute, { paymentWebhook } from '../modules/payment';
 import reviewRoute from '../modules/review';
 import sellerApplicationRoute from '../modules/seller-application';
 import sellerReviewRoute from '../modules/seller-reviews';
@@ -14,6 +14,8 @@ import assistantRoute from '../modules/assistant';
 const router = Router();
 
 // Apply auth middleware to user and order routes (protects owner operations)
+// Stripe webhook must remain public and is signature-verified inside its handler.
+router.post('/payment/webhook', paymentWebhook);
 router.use('/user', authMiddleware);
 router.use('/order', authMiddleware);
 router.use('/payment', authMiddleware);

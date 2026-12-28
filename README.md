@@ -13,7 +13,7 @@ The logical collections currently defined by the assignment are `users`, `catego
 
 ## Setup
 
-Copy `.env.example` to `.env` and configure the values. `MONGODB_URI` must point to a safe development database for local work. The Server must use the same Better Auth secret as the Client. Set `GEMINI_API_KEY` and `GEMINI_MODEL` on the Server to enable Assistant responses.
+Copy `.env.example` to `.env` and configure the values. `MONGODB_URI` must point to a safe development database for local work. The Server must use the same Better Auth secret as the Client. Set `GEMINI_API_KEY` and `GEMINI_MODEL` on the Server to enable Assistant responses. For listing checkout and webhook verification, also set `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` on the Server; `STRIPE_CURRENCY` defaults to `bdt`. For non-local Client origins, set `CORS_ORIGIN` to a comma-separated list of allowed origins.
 
 ```powershell
 npm install
