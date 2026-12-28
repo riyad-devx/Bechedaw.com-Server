@@ -130,18 +130,61 @@ router.get('/:id', async (req, res) => {
     const isOwner = userId && String(listing.sellerId) === userId;
     const isApproved = listing.status === 'approved';
 
-    if (isOwner) {
-      // Owner can see ALL their listings regardless of status
-      return res.json({ success: true, data: { listing } });
+    if (!isOwner && !isApproved) {
+      // Rejected or other status, not owner: 403 Forbidden
+      return res.status(403).json({ success: false, message: 'Access denied. This listing is not available.' });
     }
 
-    if (isApproved) {
-      // Public can see approved listings
-      return res.json({ success: true, data: { listing } });
-    }
+    const category = ObjectId.isValid(listing.categoryId)
+      ? await db.collection('categories').findOne({ _id: new ObjectId(String(listing.categoryId)) })
+      : null;
+    const seller = ObjectId.isValid(listing.sellerId)
+      ? await db.collection('users').findOne({ _id: new ObjectId(String(listing.sellerId)) })
+      : null;
 
-    // Rejected or other status, not owner: 403 Forbidden
-    return res.status(403).json({ success: false, message: 'Access denied. This listing is not available.' });
+    const sellerReviews = seller
+      ? await db.collection('reviews')
+          .find({ sellerId: new ObjectId(String(seller._id)) })
+          .toArray()
+      : [];
+    const sellerRating = sellerReviews.length
+      ? Math.round(
+          (sellerReviews.reduce((sum, review) => sum + (Number(review.rating) || 0), 0) /
+            sellerReviews.length) *
+            10
+        ) / 10
+      : null;
+
+    const similarListings = await db.collection('listings')
+      .find({
+        status: 'approved',
+        categoryId: listing.categoryId,
+        _id: { $ne: listing._id },
+      })
+      .sort({ isFeatured: -1, createdAt: -1 })
+      .limit(4)
+      .toArray();
+
+    return res.json({
+      success: true,
+      data: {
+        listing,
+        category: category
+          ? { id: category._id.toString(), name: category.name, image: category.image }
+          : null,
+        seller: seller
+          ? {
+              id: seller._id.toString(),
+              name: seller.name,
+              profileImage: seller.profileImage ?? null,
+              location: listing.location ?? null,
+              rating: sellerRating,
+              reviewCount: sellerReviews.length,
+            }
+          : null,
+        similarListings,
+      },
+    });
   } catch (e) {
     return res.status(500).json({ success: false, message: (e as Error).message });
   }
