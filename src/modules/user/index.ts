@@ -2,10 +2,7 @@ import { Router } from 'express';
 import { ObjectId } from 'mongodb';
 import { getDatabase } from '../../config/db';
 
-type AuthUser = {
-  id: string;
-  role?: string | null;
-};
+const router = Router();
 
 function isValidId(id: unknown): id is string {
   return typeof id === 'string' && ObjectId.isValid(id);
@@ -15,17 +12,24 @@ function toObjectId(id: string): ObjectId {
   return new ObjectId(id);
 }
 
-const router = Router();
+function isValidHttpUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
 
 router.get('/profile', async (req, res) => {
   try {
     const db = await getDatabase();
     const { id: userId } = req.user as { id: string };
-    if (!userId) return res.status(401).json({ success: false, message: 'Unauthorized' });
-    const user = await db.collection('users').findOne({ _id: new ObjectId(userId) });
+    if (!isValidId(userId)) return res.status(401).json({ success: false, message: 'Unauthorized' });
+    const user = await db.collection('users').findOne({ _id: toObjectId(userId) });
     if (!user) return res.status(404).json({ success: false, message: 'User not found' });
     const orderStats = await db.collection('orders').aggregate([
-      { $match: { buyerId: new ObjectId(userId) } },
+      { $match: { buyerId: toObjectId(userId) } },
       {
         $group: {
           _id: null,
@@ -72,20 +76,50 @@ router.patch('/profile', async (req, res) => {
   try {
     const db = await getDatabase();
     const { id: userId } = req.user as { id: string };
-    if (!userId) return res.status(401).json({ success: false, message: 'Unauthorized' });
-    const body = req.body as {
-      businessName?: string;
-      businessDescription?: string;
-      contactInfo?: string;
-      image?: string;
-    };
-    const update: any = { updatedAt: new Date() };
-    if (body.businessName !== undefined) update.businessName = body.businessName;
-    if (body.businessDescription !== undefined) update.businessDescription = body.businessDescription;
-    if (body.contactInfo !== undefined) update.contactInfo = body.contactInfo;
-    if (body.image !== undefined) update.profileImage = body.image;
+    if (!isValidId(userId)) return res.status(401).json({ success: false, message: 'Unauthorized' });
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const update: Record<string, unknown> = { updatedAt: new Date() };
+    let hasField = false;
+
+    if (body.businessName !== undefined) {
+      if (typeof body.businessName !== 'string' || body.businessName.trim().length > 120) {
+        return res.status(400).json({ success: false, message: 'Business name must be at most 120 characters' });
+      }
+      update.businessName = body.businessName.trim();
+      hasField = true;
+    }
+    if (body.businessDescription !== undefined) {
+      if (typeof body.businessDescription !== 'string' || body.businessDescription.trim().length > 1000) {
+        return res.status(400).json({ success: false, message: 'Business description must be at most 1000 characters' });
+      }
+      update.businessDescription = body.businessDescription.trim();
+      hasField = true;
+    }
+    if (body.contactInfo !== undefined) {
+      if (typeof body.contactInfo !== 'string' || body.contactInfo.trim().length > 200) {
+        return res.status(400).json({ success: false, message: 'Contact information must be at most 200 characters' });
+      }
+      update.contactInfo = body.contactInfo.trim();
+      hasField = true;
+    }
+    if (body.image !== undefined) {
+      if (typeof body.image !== 'string' || body.image.trim().length > 500) {
+        return res.status(400).json({ success: false, message: 'Profile image must be at most 500 characters' });
+      }
+      const imageValue = body.image.trim();
+      if (imageValue && !isValidHttpUrl(imageValue)) {
+        return res.status(400).json({ success: false, message: 'Profile image must be a valid http(s) URL' });
+      }
+      update.profileImage = imageValue;
+      hasField = true;
+    }
+
+    if (!hasField) {
+      return res.status(400).json({ success: false, message: 'No profile fields were provided' });
+    }
+
     const result = await db.collection('users').updateOne(
-      { _id: new ObjectId(userId) },
+      { _id: toObjectId(userId) },
       { $set: update }
     );
     if (result.matchedCount === 0) return res.status(404).json({ success: false, message: 'User not found' });
@@ -110,23 +144,31 @@ router.get('/orders', async (req, res) => {
     const ordersWithDetails = await Promise.all(
       orders.map(async (order) => {
         const listing = ObjectId.isValid(order.listingId)
-          ? await db.collection('listings').findOne({ _id: new ObjectId(order.listingId as string) })
+          ? await db.collection('listings').findOne({ _id: new ObjectId(String(order.listingId)) })
+          : null;
+        const seller = ObjectId.isValid(order.sellerId)
+          ? await db.collection('users').findOne({ _id: new ObjectId(String(order.sellerId)) })
           : null;
         const payment = await db.collection('payments').findOne({ orderId: order._id });
 
         const price = listing?.price !== undefined ? listing.price : 0;
         const title = listing?.title ? listing.title : 'Untitled';
+        const id = order._id.toString();
 
         return {
-          _id: order._id.toString(),
+          id,
+          _id: id,
           status: order.status,
-          paymentStatus: payment ? payment.status : 'pending',
+          paymentStatus: payment?.status ?? order.paymentStatus ?? 'pending',
+          transactionId: typeof payment?.transactionId === 'string' ? payment.transactionId : null,
           amount: order.amount,
           createdAt: order.createdAt,
-          listingId: order.listingId,
+          listingId: order.listingId ? String(order.listingId) : null,
           listingTitle: title,
+          title,
           listingPrice: price,
-          sellerId: order.sellerId,
+          sellerId: order.sellerId ? String(order.sellerId) : null,
+          sellerName: typeof seller?.name === 'string' ? seller.name : null,
         };
       })
     );
@@ -152,37 +194,44 @@ router.get('/orders/:id', async (req, res) => {
     }
 
     const listing = ObjectId.isValid(order.listingId)
-      ? await db.collection('listings').findOne({ _id: new ObjectId(order.listingId as string) })
+      ? await db.collection('listings').findOne({ _id: new ObjectId(String(order.listingId)) })
       : null;
     const buyer = ObjectId.isValid(order.buyerId)
-      ? await db.collection('users').findOne({ _id: order.buyerId })
+      ? await db.collection('users').findOne({ _id: new ObjectId(String(order.buyerId)) })
       : null;
     const seller = ObjectId.isValid(order.sellerId)
-      ? await db.collection('users').findOne({ _id: order.sellerId })
+      ? await db.collection('users').findOne({ _id: new ObjectId(String(order.sellerId)) })
+      : null;
+    const category = listing && ObjectId.isValid(listing.categoryId)
+      ? await db.collection('categories').findOne({ _id: new ObjectId(String(listing.categoryId)) })
       : null;
     const payment = await db.collection('payments').findOne({ orderId: order._id });
+    const existingReview = await db.collection('reviews').findOne({ orderId: order._id });
 
-    const status = order.status ? order.status : 'unknown';
-
-    return res.json({ success: true, data: {
-      _id: order._id.toString(),
-      status: status,
-      paymentStatus: payment ? payment.status : 'pending',
+    const id = order._id.toString();
+    const orderData = {
+      id,
+      _id: id,
+      status: order.status ? order.status : 'unknown',
+      paymentStatus: payment?.status ?? order.paymentStatus ?? 'pending',
       amount: order.amount,
       createdAt: order.createdAt,
       listing: listing
         ? {
+            id: listing._id.toString(),
             _id: listing._id.toString(),
             title: listing.title,
             description: listing.description,
             condition: listing.condition,
             price: listing.price,
-            images: listing.images ? listing.images : [],
+            images: Array.isArray(listing.images) ? listing.images : [],
             categoryId: listing.categoryId ? listing.categoryId.toString() : '',
+            category: category?.name ?? '',
           }
         : null,
       buyer: buyer
         ? {
+            id: buyer._id.toString(),
             _id: buyer._id.toString(),
             name: buyer.name,
             email: buyer.email,
@@ -190,13 +239,18 @@ router.get('/orders/:id', async (req, res) => {
         : null,
       seller: seller
         ? {
+            id: seller._id.toString(),
             _id: seller._id.toString(),
             name: seller.name,
             email: seller.email,
           }
         : null,
       shippingAddress: order.shippingAddress,
-    }});
+      transactionId: typeof payment?.transactionId === 'string' ? payment.transactionId : null,
+      hasReview: Boolean(existingReview),
+    };
+
+    return res.json({ success: true, data: { order: orderData } });
   } catch (e) {
     return res.status(500).json({ success: false, message: (e as Error).message });
   }
@@ -216,18 +270,7 @@ router.patch('/orders/:id/mark-delivered', async (req, res) => {
       return res.status(403).json({ success: false, message: 'You are not authorized to mark this order as delivered' });
     }
 
-    const status = order.status ? order.status : '';
-    let canMarkDelivered = false;
-    if (status === 'shipped') {
-      canMarkDelivered = true;
-    } else if (status === 'confirmed') {
-      const p = await db.collection('payments').findOne({ orderId: order._id });
-      if (p && p.status === 'paid') {
-        canMarkDelivered = true;
-      }
-    }
-
-    if (!canMarkDelivered) {
+    if (order.status !== 'shipped') {
       return res.status(400).json({
         success: false,
         message: 'Order cannot be marked as delivered yet. Wait for the seller to ship the item.',
@@ -235,7 +278,7 @@ router.patch('/orders/:id/mark-delivered', async (req, res) => {
     }
 
     const result = await db.collection('orders').updateOne(
-      { _id: orderObjectId },
+      { _id: orderObjectId, buyerId: order.buyerId, status: 'shipped' },
       { $set: { status: 'delivered', updatedAt: new Date() } }
     );
 
@@ -244,7 +287,6 @@ router.patch('/orders/:id/mark-delivered', async (req, res) => {
     }
 
     const updatedOrder = await db.collection('orders').findOne({ _id: orderObjectId });
-
     return res.json({ success: true, data: { order: updatedOrder } });
   } catch (e) {
     return res.status(500).json({ success: false, message: (e as Error).message });
@@ -256,25 +298,32 @@ router.post('/orders/:id/review', async (req, res) => {
     const db = await getDatabase();
     if (!isValidId(req.params.id)) return res.status(400).json({ success: false, message: 'Invalid order id' });
 
-    const { rating, comment } = req.body as { rating: number; comment: string };
+    const body = (req.body ?? {}) as { rating?: unknown; comment?: unknown };
     const { id: buyerId } = req.user as { id: string };
 
-    if (!buyerId) return res.status(401).json({ success: false, message: 'Authentication required' });
-    if (typeof rating !== 'number' || rating < 1 || rating > 5) {
-      return res.status(400).json({ success: false, message: 'Rating must be 1-5' });
+    if (!isValidId(buyerId)) return res.status(401).json({ success: false, message: 'Authentication required' });
+    if (typeof body.rating !== 'number' || !Number.isInteger(body.rating) || body.rating < 1 || body.rating > 5) {
+      return res.status(400).json({ success: false, message: 'Rating must be an integer from 1 to 5' });
     }
-    if (!comment || comment.trim().length === 0) {
+    if (typeof body.comment !== 'string' || !body.comment.trim()) {
       return res.status(400).json({ success: false, message: 'Comment must be non-empty text' });
+    }
+    const comment = body.comment.trim();
+    if (comment.length > 1000) {
+      return res.status(400).json({ success: false, message: 'Comment must be 1000 characters or fewer' });
     }
 
     const orderObjectId = new ObjectId(req.params.id);
     const order = await db.collection('orders').findOne({
       _id: orderObjectId,
-      buyerId: new ObjectId(buyerId),
+      buyerId: toObjectId(buyerId),
       status: 'delivered',
     });
     if (!order) {
       return res.status(403).json({ success: false, message: 'You can only review delivered orders' });
+    }
+    if (!ObjectId.isValid(order.sellerId) || !ObjectId.isValid(order.listingId)) {
+      return res.status(409).json({ success: false, message: 'Order is missing seller or listing information' });
     }
 
     const existingReview = await db.collection('reviews').findOne({ orderId: orderObjectId });
@@ -282,22 +331,25 @@ router.post('/orders/:id/review', async (req, res) => {
       return res.status(409).json({ success: false, message: 'This order already has a review' });
     }
 
-    const seller = ObjectId.isValid(order.sellerId)
-      ? await db.collection('users').findOne({ _id: order.sellerId })
-      : null;
-
     const review = {
       orderId: orderObjectId,
-      reviewerId: new ObjectId(buyerId),
+      reviewerId: toObjectId(buyerId),
       sellerId: toObjectId(String(order.sellerId)),
       listingId: toObjectId(String(order.listingId)),
-      rating: Math.trunc(rating),
-      comment: comment.trim(),
+      rating: body.rating,
+      comment,
       createdAt: new Date(),
     };
 
-    const result = await db.collection('reviews').insertOne(review);
-    return res.status(201).json({ success: true, data: { review: { ...review, _id: result.insertedId } } });
+    try {
+      const result = await db.collection('reviews').insertOne(review);
+      return res.status(201).json({ success: true, data: { review: { ...review, _id: result.insertedId } } });
+    } catch (error) {
+      if ((error as { code?: number }).code === 11000) {
+        return res.status(409).json({ success: false, message: 'This order already has a review' });
+      }
+      throw error;
+    }
   } catch (e) {
     return res.status(500).json({ success: false, message: (e as Error).message });
   }
@@ -307,36 +359,32 @@ router.get('/reviews', async (req, res) => {
   try {
     const db = await getDatabase();
     const { id: buyerId } = req.user as { id: string };
-    if (!buyerId) return res.status(401).json({ success: false, message: 'Unauthorized' });
+    if (!isValidId(buyerId)) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
     const reviews = await db.collection('reviews')
-      .find({ reviewerId: new ObjectId(buyerId) })
+      .find({ reviewerId: toObjectId(buyerId) })
       .sort({ createdAt: -1 })
       .toArray();
 
     const reviewsWithDetails = await Promise.all(
       reviews.map(async (review) => {
         const order = ObjectId.isValid(review.orderId)
-          ? await db.collection('orders').findOne({ _id: review.orderId })
+          ? await db.collection('orders').findOne({ _id: new ObjectId(String(review.orderId)) })
           : null;
-        const listing = order ? ObjectId.isValid(order.listingId)
-          ? await db.collection('listings').findOne({ _id: order.listingId })
-          : null
+        const listing = order && ObjectId.isValid(order.listingId)
+          ? await db.collection('listings').findOne({ _id: new ObjectId(String(order.listingId)) })
           : null;
-        const seller = order ? ObjectId.isValid(order.sellerId)
-          ? await db.collection('users').findOne({ _id: order.sellerId })
-          : null
+        const seller = order && ObjectId.isValid(order.sellerId)
+          ? await db.collection('users').findOne({ _id: new ObjectId(String(order.sellerId)) })
           : null;
-
-        const rating = review.rating ? review.rating : 0;
-        const comment = review.comment ? review.comment : '';
 
         return {
+          id: review._id.toString(),
           _id: review._id.toString(),
-          rating: rating,
-          comment: comment,
+          rating: review.rating ?? 0,
+          comment: review.comment ?? '',
           createdAt: review.createdAt,
-          orderId: review.orderId.toString(),
+          orderId: review.orderId ? review.orderId.toString() : '',
           listingTitle: listing ? listing.title : 'Unknown listing',
           sellerName: seller ? seller.name : 'Unknown seller',
         };
@@ -357,7 +405,13 @@ router.get('/wishlist', async (req, res) => {
 
     const user = await db.collection('users').findOne({ _id: toObjectId(userId) });
     const wishlistIds = Array.isArray(user?.wishlist) ? (user.wishlist as unknown[]) : [];
-    const objectIds = wishlistIds.filter((value): value is ObjectId => value instanceof ObjectId);
+    const objectIds = wishlistIds
+      .map((value) => {
+        if (value instanceof ObjectId) return value;
+        if (typeof value === 'string' && ObjectId.isValid(value)) return new ObjectId(value);
+        return null;
+      })
+      .filter((value): value is ObjectId => value !== null);
     if (objectIds.length === 0) return res.json({ success: true, data: { listings: [] } });
 
     const listings = await db.collection('listings')
@@ -380,19 +434,21 @@ router.patch('/wishlist', async (req, res) => {
     if (typeof listingId !== 'string' || !isValidId(listingId)) {
       return res.status(400).json({ success: false, message: 'Valid listing id is required' });
     }
+    if (typeof add !== 'boolean') {
+      return res.status(400).json({ success: false, message: 'add must be a boolean' });
+    }
     const listing = await db.collection('listings').findOne({ _id: toObjectId(listingId) });
     if (!listing || listing.status !== 'approved') {
       return res.status(404).json({ success: false, message: 'Approved listing not found' });
     }
 
-    const shouldAdd = add === true;
     const users = db.collection<{ wishlist: ObjectId[] }>('users');
-    if (shouldAdd) {
+    if (add) {
       await users.updateOne({ _id: toObjectId(userId) }, { $addToSet: { wishlist: toObjectId(listingId) } });
     } else {
       await users.updateOne({ _id: toObjectId(userId) }, { $pull: { wishlist: toObjectId(listingId) } });
     }
-    return res.json({ success: true, data: { wishlisted: shouldAdd } });
+    return res.json({ success: true, data: { wishlisted: add } });
   } catch (e) {
     return res.status(500).json({ success: false, message: (e as Error).message });
   }

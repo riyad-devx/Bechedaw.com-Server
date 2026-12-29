@@ -9,11 +9,12 @@ const ORDER_STATUSES = ['pending', 'confirmed', 'shipped', 'delivered', 'cancell
 type OrderStatus = (typeof ORDER_STATUSES)[number];
 
 // Fulfillment transitions an owning approved seller may perform.
-// Admin users may transition to any other valid status.
+// Sellers can only cancel an unpaid pending order or ship a paid confirmed
+// order. Marking an order delivered is reserved for the buyer.
 const SELLER_STATUS_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
-  pending: ['confirmed', 'cancelled'],
-  confirmed: ['shipped', 'cancelled'],
-  shipped: ['delivered'],
+  pending: ['cancelled'],
+  confirmed: ['shipped'],
+  shipped: [],
   delivered: [],
   cancelled: [],
   refunded: [],
@@ -43,6 +44,102 @@ function canAccessOrderPayment(
   return false;
 }
 
+// Seller-only: MongoDB aggregation pipeline analytics for the authenticated seller.
+router.get('/seller/analytics', requireApprovedSeller, async (req, res) => {
+  try {
+    const db = await getDatabase();
+    const { id: sellerId } = req.user as { id: string };
+    if (!sellerId || !ObjectId.isValid(sellerId)) {
+      return res.status(401).json({ success: false, message: 'Unauthorized' });
+    }
+    const sellerObjectId = new ObjectId(sellerId);
+
+    const [listingCounts, orderStats, monthlyRevenue] = await Promise.all([
+      db.collection('listings').aggregate([
+        { $match: { sellerId: sellerObjectId } },
+        { $group: { _id: '$status', count: { $sum: 1 } } },
+        { $project: { _id: 0, status: '$_id', count: 1 } },
+      ]).toArray(),
+      db.collection('orders').aggregate([
+        { $match: { sellerId: sellerObjectId } },
+        {
+          $group: {
+            _id: null,
+            totalOrders: { $sum: 1 },
+            totalRevenue: {
+              $sum: {
+                $cond: [
+                  { $eq: ['$paymentStatus', 'paid'] },
+                  { $ifNull: ['$amount', 0] },
+                  0,
+                ],
+              },
+            },
+            pendingShipments: {
+              $sum: {
+                $cond: [
+                  {
+                    $and: [
+                      { $eq: ['$status', 'confirmed'] },
+                      { $eq: ['$paymentStatus', 'paid'] },
+                    ],
+                  },
+                  1,
+                  0,
+                ],
+              },
+            },
+          },
+        },
+        { $project: { _id: 0, totalOrders: 1, totalRevenue: 1, pendingShipments: 1 } },
+      ]).toArray(),
+      db.collection('orders').aggregate([
+        { $match: { sellerId: sellerObjectId, paymentStatus: 'paid', createdAt: { $type: 'date' } } },
+        {
+          $group: {
+            _id: { $dateToString: { format: '%Y-%m', date: '$createdAt' } },
+            revenue: { $sum: { $ifNull: ['$amount', 0] } },
+            orders: { $sum: 1 },
+          },
+        },
+        { $sort: { _id: 1 } },
+        { $project: { _id: 0, month: '$_id', revenue: 1, orders: 1 } },
+      ]).toArray(),
+    ]);
+
+    const byStatus = new Map<string, number>();
+    let totalListings = 0;
+    for (const row of listingCounts) {
+      const count = Number(row.count) || 0;
+      byStatus.set(String(row.status), count);
+      totalListings += count;
+    }
+
+    const orderSummary = orderStats[0] as
+      | { totalOrders?: number; totalRevenue?: number; pendingShipments?: number }
+      | undefined;
+
+    return res.json({
+      success: true,
+      data: {
+        analytics: {
+          totalListings,
+          activeListings: (byStatus.get('approved') ?? 0) + (byStatus.get('active') ?? 0),
+          pendingListings: byStatus.get('pending') ?? 0,
+          rejectedListings: byStatus.get('rejected') ?? 0,
+          soldListings: byStatus.get('sold') ?? 0,
+          totalOrders: orderSummary?.totalOrders ?? 0,
+          totalRevenue: orderSummary?.totalRevenue ?? 0,
+          pendingShipments: orderSummary?.pendingShipments ?? 0,
+          monthlyRevenue,
+        },
+      },
+    });
+  } catch (e) {
+    return res.status(500).json({ success: false, message: (e as Error).message });
+  }
+});
+
 // Seller-only: returns only the authenticated seller's own orders.
 router.get('/seller', requireApprovedSeller, async (req, res) => {
   try {
@@ -54,17 +151,24 @@ router.get('/seller', requireApprovedSeller, async (req, res) => {
     const orders = await db.collection('orders')
       .find({ sellerId: new ObjectId(sellerId) })
       .sort({ createdAt: -1 })
-      .limit(20)
+      .limit(100)
       .toArray();
     const ordersWithListing = await Promise.all(
       orders.map(async (order) => {
         const listing = ObjectId.isValid(order.listingId)
-          ? await db.collection('listings').findOne({ _id: new ObjectId(order.listingId as string) })
+          ? await db.collection('listings').findOne({ _id: new ObjectId(String(order.listingId)) })
           : null;
+        const buyer = ObjectId.isValid(order.buyerId)
+          ? await db.collection('users').findOne({ _id: new ObjectId(String(order.buyerId)) })
+          : null;
+        const payment = await db.collection('payments').findOne({ orderId: order._id });
         return {
           ...order,
+          id: order._id.toString(),
           listingTitle: listing?.title ?? 'Untitled',
           listingPrice: listing?.price ?? 0,
+          buyerName: buyer?.name ?? null,
+          paymentStatus: order.paymentStatus ?? payment?.status ?? 'unpaid',
         };
       })
     );
@@ -84,19 +188,20 @@ router.get('/buyer', async (req, res) => {
     const orders = await db.collection('orders')
       .find({ buyerId: new ObjectId(buyerId) })
       .sort({ createdAt: -1 })
-      .limit(20)
+      .limit(100)
       .toArray();
     const ordersWithDetails = await Promise.all(
       orders.map(async (order) => {
         const listing = ObjectId.isValid(order.listingId)
-          ? await db.collection('listings').findOne({ _id: new ObjectId(order.listingId as string) })
+          ? await db.collection('listings').findOne({ _id: new ObjectId(String(order.listingId)) })
           : null;
         const payment = await db.collection('payments').findOne({ orderId: order._id });
         return {
           ...order,
+          id: order._id.toString(),
           listingTitle: listing?.title ?? 'Untitled',
           listingPrice: listing?.price ?? 0,
-          paymentStatus: payment?.status ?? 'pending',
+          paymentStatus: order.paymentStatus ?? payment?.status ?? 'pending',
         };
       })
     );
@@ -172,8 +277,27 @@ router.patch('/:id/status', async (req, res) => {
     if (!allowedStatuses.includes(nextStatus)) {
       return res.status(400).json({
         success: false,
-        message: `Order status cannot change from ${String(order.status)} to ${nextStatus}`,
+        message: nextStatus === 'delivered'
+          ? 'Only the buyer can mark an order as delivered'
+          : `Order status cannot change from ${String(order.status)} to ${nextStatus}`,
       });
+    }
+
+    if (!isAdmin) {
+      const payment = await db.collection('payments').findOne({ orderId: order._id });
+      const isPaid = order.paymentStatus === 'paid' || payment?.status === 'paid';
+      if (nextStatus === 'cancelled' && isPaid) {
+        return res.status(400).json({
+          success: false,
+          message: 'Paid orders cannot be cancelled by the seller; contact an admin for a refund',
+        });
+      }
+      if (nextStatus === 'shipped' && !isPaid) {
+        return res.status(400).json({
+          success: false,
+          message: 'Payment must be verified before the order can be shipped',
+        });
+      }
     }
 
     const result = await db.collection('orders').updateOne(

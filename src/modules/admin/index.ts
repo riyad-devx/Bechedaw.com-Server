@@ -52,12 +52,21 @@ function asString(value: unknown): string {
   return typeof value === 'string' ? value : '';
 }
 
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function asNumber(value: unknown): number {
   return typeof value === 'number' ? value : Number(value) || 0;
 }
 
 function asBoolean(value: unknown): boolean {
   return typeof value === 'boolean' ? value : Boolean(value);
+}
+
+function asStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === 'string' && item.trim() !== '');
 }
 
 function toDate(value: unknown): Date {
@@ -134,6 +143,7 @@ function toAdminListing(listing: any, ref: RefData): AdminListing {
     status: asString(listing.status),
     isFeatured: asBoolean(listing.isFeatured),
     views: asNumber(listing.views),
+    images: asStringArray(listing.images),
     createdAt: toDate(listing.createdAt),
   };
 }
@@ -145,26 +155,112 @@ router.get('/overview', async (req, res) => {
 
     const [usersResult, sellersResult, listingsResult, ordersResult, revenueResult, monthlyListings, monthlyOrders] =
       await Promise.all([
-        db.collection('users').aggregate([{ $count: { total: 1 } }]).toArray(),
-        db.collection('users').aggregate([{ $match: { role: 'seller' } }, { $count: { total: 1 } }]).toArray(),
-        db.collection('listings').aggregate([{ $count: { total: 1 } }]).toArray(),
-        db.collection('orders').aggregate([{ $count: { total: 1 } }]).toArray(),
+        db.collection('users').aggregate([{ $count: 'total' }]).toArray(),
+        db.collection('users').aggregate([{ $match: { role: 'seller' } }, { $count: 'total' }]).toArray(),
+        db.collection('listings').aggregate([{ $count: 'total' }]).toArray(),
+        db.collection('orders').aggregate([{ $count: 'total' }]).toArray(),
         db.collection('payments').aggregate([
           { $match: { status: 'paid' } },
           { $group: { _id: null, totalRevenue: { $sum: '$amount' } } },
           { $project: { _id: 0, totalRevenue: 1 } },
         ]).toArray(),
         db.collection('listings').aggregate([
-          { $group: { _id: { $dateTrunc: { date: 'month', format: 'yyyy-MM' } }, count: { $sum: 1 } } },
+          { $match: { createdAt: { $type: 'date' } } },
+          {
+            $group: {
+              _id: { $dateToString: { format: '%Y-%m', date: '$createdAt' } },
+              count: { $sum: 1 },
+            },
+          },
           { $sort: { _id: 1 } },
           { $project: { _id: 0, month: '$_id', count: 1 } },
         ]).toArray(),
         db.collection('orders').aggregate([
-          { $group: { _id: { $dateTrunc: { date: 'month', format: 'yyyy-MM' } }, count: { $sum: 1 } } },
+          { $match: { createdAt: { $type: 'date' } } },
+          {
+            $group: {
+              _id: { $dateToString: { format: '%Y-%m', date: '$createdAt' } },
+              count: { $sum: 1 },
+            },
+          },
           { $sort: { _id: 1 } },
           { $project: { _id: 0, month: '$_id', count: 1 } },
         ]).toArray(),
       ]);
+
+    const [
+      pendingApplicationsResult,
+      monthlyRevenue,
+      listingStatusDistribution,
+      orderStatusDistribution,
+      popularCategories,
+      sellerApprovalTrends,
+    ] = await Promise.all([
+      db.collection('sellerApplications').aggregate([{ $match: { status: 'pending' } }, { $count: 'total' }]).toArray(),
+      db.collection('payments').aggregate([
+        { $match: { status: 'paid', createdAt: { $type: 'date' } } },
+        {
+          $group: {
+            _id: { $dateToString: { format: '%Y-%m', date: '$createdAt' } },
+            revenue: { $sum: '$amount' },
+          },
+        },
+        { $sort: { _id: 1 } },
+        { $project: { _id: 0, month: '$_id', revenue: 1 } },
+      ]).toArray(),
+      db.collection('listings').aggregate([
+        { $group: { _id: '$status', count: { $sum: 1 } } },
+        { $sort: { count: -1 } },
+        { $project: { _id: 0, status: { $ifNull: ['$_id', 'unknown'] }, count: 1 } },
+      ]).toArray(),
+      db.collection('orders').aggregate([
+        { $group: { _id: '$status', count: { $sum: 1 } } },
+        { $sort: { count: -1 } },
+        { $project: { _id: 0, status: { $ifNull: ['$_id', 'unknown'] }, count: 1 } },
+      ]).toArray(),
+      db.collection('listings').aggregate([
+        { $group: { _id: '$categoryId', count: { $sum: 1 } } },
+        { $sort: { count: -1 } },
+        { $limit: 8 },
+        {
+          $lookup: {
+            from: 'categories',
+            localField: '_id',
+            foreignField: '_id',
+            as: 'category',
+          },
+        },
+        {
+          $project: {
+            _id: 0,
+            categoryId: { $toString: '$_id' },
+            name: { $ifNull: [{ $arrayElemAt: ['$category.name', 0] }, 'Uncategorized'] },
+            count: 1,
+          },
+        },
+      ]).toArray(),
+      db.collection('sellerApplications').aggregate([
+        { $match: { createdAt: { $type: 'date' } } },
+        {
+          $group: {
+            _id: {
+              month: { $dateToString: { format: '%Y-%m', date: '$createdAt' } },
+              status: '$status',
+            },
+            count: { $sum: 1 },
+          },
+        },
+        { $sort: { '_id.month': 1, '_id.status': 1 } },
+        {
+          $project: {
+            _id: 0,
+            month: '$_id.month',
+            status: { $ifNull: ['$_id.status', 'unknown'] },
+            count: 1,
+          },
+        },
+      ]).toArray(),
+    ]);
 
     const countOf = (result: Array<{ total?: number }>): number =>
       result.length > 0 ? (result[0]?.total ?? 0) : 0;
@@ -177,6 +273,12 @@ router.get('/overview', async (req, res) => {
       totalRevenue: revenueResult.length > 0 ? (revenueResult[0] as { totalRevenue?: number }).totalRevenue ?? 0 : 0,
       monthlyListings: monthlyListings as Array<{ month: string; count: number }>,
       monthlyOrders: monthlyOrders as Array<{ month: string; count: number }>,
+      pendingSellerApplications: countOf(pendingApplicationsResult as Array<{ total?: number }>),
+      monthlyRevenue: monthlyRevenue as Array<{ month: string; revenue: number }>,
+      listingStatusDistribution: listingStatusDistribution as Array<{ status: string; count: number }>,
+      orderStatusDistribution: orderStatusDistribution as Array<{ status: string; count: number }>,
+      popularCategories: popularCategories as Array<{ categoryId: string; name: string; count: number }>,
+      sellerApprovalTrends: sellerApprovalTrends as Array<{ month: string; status: string; count: number }>,
     };
 
     return res.json({ success: true, data: { overview } });
@@ -192,8 +294,8 @@ router.get('/users', async (req, res) => {
     const q = req.query as Query;
     const filter: Record<string, any> = {};
 
-    if (q.search) {
-      const pattern = new RegExp(q.search, 'i');
+    if (typeof q.search === 'string' && q.search.trim()) {
+      const pattern = new RegExp(escapeRegex(q.search.trim()), 'i');
       filter.$or = [{ name: { $regex: pattern } }, { email: { $regex: pattern } }];
     }
     if (q.role) filter.role = q.role;
@@ -267,6 +369,9 @@ router.patch('/users/:id', async (req, res) => {
     if (!isValidId(req.params.id)) return res.status(400).json({ success: false, message: 'Invalid user id' });
     const body = req.body as { isBanned?: unknown };
     if (typeof body.isBanned !== 'boolean') return res.status(400).json({ success: false, message: 'isBanned must be a boolean' });
+    if (body.isBanned && req.user?.id === req.params.id) {
+      return res.status(400).json({ success: false, message: 'You cannot ban your own admin account' });
+    }
 
     const result = await db.collection('users').updateOne(
       { _id: toObjectId(req.params.id) },
@@ -384,6 +489,9 @@ router.patch('/sellers/:id', async (req, res) => {
     if (!isValidId(req.params.id)) return res.status(400).json({ success: false, message: 'Invalid seller id' });
     const body = req.body as { isBanned?: unknown };
     if (typeof body.isBanned !== 'boolean') return res.status(400).json({ success: false, message: 'isBanned must be a boolean' });
+    if (body.isBanned && req.user?.id === req.params.id) {
+      return res.status(400).json({ success: false, message: 'You cannot ban your own admin account' });
+    }
 
     const result = await db.collection('users').updateOne(
       { _id: toObjectId(req.params.id) },
@@ -403,8 +511,8 @@ router.get('/listings', async (req, res) => {
     const q = req.query as Query;
     const filter: Record<string, any> = {};
 
-    if (q.search) {
-      const pattern = new RegExp(q.search, 'i');
+    if (typeof q.search === 'string' && q.search.trim()) {
+      const pattern = new RegExp(escapeRegex(q.search.trim()), 'i');
       filter.$or = [{ title: { $regex: pattern } }, { description: { $regex: pattern } }];
     }
     if (q.status) {
@@ -428,7 +536,7 @@ router.get('/listings', async (req, res) => {
     const sortField = ['title', 'price', 'createdAt', 'status', 'isFeatured', 'views'].includes(q.sort ?? '')
       ? (q.sort as string)
       : 'createdAt';
-    const sortDir = q.order === 'desc' || q.order === '-1' ? -1 : 1;
+    const sortDir = q.order === 'asc' || q.order === '1' ? 1 : -1;
     const limit = Math.min(Number(q.limit ?? 50) || 50, 100);
 
     const listings: any[] = await db.collection('listings').find(filter)
@@ -625,21 +733,43 @@ router.patch('/orders/:id', async (req, res) => {
     }
 
     const newStatus = body.status as string;
+    if (newStatus === 'cancelled' && order.paymentStatus === 'paid') {
+      return res.status(409).json({
+        success: false,
+        message: 'Paid orders must be refunded instead of cancelled',
+      });
+    }
+
+    const now = new Date();
+    const updateFields: Record<string, unknown> = { status: newStatus, updatedAt: now };
+    if (newStatus === 'refunded') updateFields.paymentStatus = 'refunded';
+
     await db.collection('orders').updateOne(
       { _id: order._id },
-      { $set: { status: newStatus, updatedAt: new Date() } }
+      { $set: updateFields }
     );
 
     if (newStatus === 'refunded') {
-      await db.collection('orders').updateOne(
-        { _id: order._id },
-        { $set: { paymentStatus: 'refunded' } }
-      );
       const payment: any = await db.collection('payments').findOne({ orderId: order._id });
       if (payment && asString(payment.status) !== 'refunded') {
         await db.collection('payments').updateOne(
           { _id: payment._id },
           { $set: { status: 'refunded' } }
+        );
+      }
+    }
+
+    if ((newStatus === 'refunded' || newStatus === 'cancelled') && order.listingId && ObjectId.isValid(order.listingId)) {
+      const listingObjectId = new ObjectId(String(order.listingId));
+      const otherActiveOrders = await db.collection('orders').countDocuments({
+        listingId: listingObjectId,
+        _id: { $ne: order._id },
+        status: { $nin: ['cancelled', 'refunded'] },
+      });
+      if (otherActiveOrders === 0) {
+        await db.collection('listings').updateOne(
+          { _id: listingObjectId, status: 'sold' },
+          { $set: { status: 'approved', updatedAt: now } }
         );
       }
     }
