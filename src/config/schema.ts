@@ -1,4 +1,4 @@
-import type { Db, Document } from 'mongodb';
+import type { Db, Document, IndexSpecification } from 'mongodb';
 
 const numericBsonTypes = ['int', 'long', 'double', 'decimal'];
 const objectIdReference = { bsonType: 'objectId' };
@@ -137,6 +137,46 @@ const collectionValidators: Record<string, Document> = {
       },
     },
   },
+  notifications: {
+    $jsonSchema: {
+      bsonType: 'object',
+      required: ['userId', 'type', 'title', 'message', 'read', 'createdAt'],
+      properties: {
+        userId: objectIdReference,
+        type: {
+          bsonType: 'string',
+          enum: [
+            'listing_approved',
+            'listing_rejected',
+            'seller_application_approved',
+            'seller_application_rejected',
+            'new_paid_order',
+            'payment_successful',
+            'order_status_updated',
+            'refund_successful',
+          ],
+        },
+        title: { bsonType: 'string', maxLength: 120 },
+        message: { bsonType: 'string', maxLength: 500 },
+        link: { bsonType: ['string', 'null'], maxLength: 500 },
+        read: { bsonType: 'bool' },
+        createdAt: dateField,
+        updatedAt: dateField,
+      },
+    },
+  },
+  rateLimits: {
+    $jsonSchema: {
+      bsonType: 'object',
+      required: ['key', 'windowStart', 'count', 'expiresAt'],
+      properties: {
+        key: { bsonType: 'string' },
+        windowStart: { bsonType: 'number' },
+        count: { bsonType: 'number' },
+        expiresAt: dateField,
+      },
+    },
+  },
 };
 
 async function ensureValidatedCollection(db: Db, name: string, validator: Document) {
@@ -160,30 +200,49 @@ async function ensureValidatedCollection(db: Db, name: string, validator: Docume
   }
 }
 
+/**
+ * Create an index without crashing startup if it cannot be built (for example,
+ * because existing production data violates a new uniqueness constraint).
+ * Failures are logged and treated as non-fatal deployment-configuration issues
+ * to be resolved via a documented migration.
+ */
+async function safeCreateIndex(db: Db, collection: string, keys: IndexSpecification, options: Record<string, unknown>): Promise<void> {
+  try {
+    await db.collection(collection).createIndex(keys, options);
+  } catch (error) {
+    console.error(
+      `[schema] could not create index ${options.name ?? String(options)} on ${collection}:`,
+      error instanceof Error ? error.message : String(error)
+    );
+  }
+}
+
 export async function ensureDatabaseSchema(db: Db): Promise<void> {
   for (const [name, validator] of Object.entries(collectionValidators)) {
     await ensureValidatedCollection(db, name, validator);
   }
 
-  const userIndexes = await db.collection('users').listIndexes().toArray();
-  if (!userIndexes.some((index) => index.key.email === 1 && index.unique === true)) {
-    await db.collection('users').createIndex({ email: 1 }, { name: 'users_email_uidx', unique: true });
-  }
-
   await Promise.all([
-    db.collection('users').createIndex({ role: 1, sellerStatus: 1 }, { name: 'users_role_seller_status_idx' }),
-    db.collection('categories').createIndex({ isActive: 1, name: 1 }, { name: 'categories_active_name_idx' }),
-    db.collection('listings').createIndex({ sellerId: 1, createdAt: -1 }, { name: 'listings_seller_created_idx' }),
-    db.collection('listings').createIndex({ categoryId: 1, status: 1, createdAt: -1 }, { name: 'listings_category_status_created_idx' }),
-    db.collection('listings').createIndex({ status: 1, isFeatured: -1, createdAt: -1 }, { name: 'listings_status_featured_created_idx' }),
-    db.collection('orders').createIndex({ buyerId: 1, createdAt: -1 }, { name: 'orders_buyer_created_idx' }),
-    db.collection('orders').createIndex({ sellerId: 1, createdAt: -1 }, { name: 'orders_seller_created_idx' }),
-    db.collection('orders').createIndex({ listingId: 1 }, { name: 'orders_listing_idx' }),
-    db.collection('payments').createIndex({ transactionId: 1 }, { name: 'payments_transaction_uidx', unique: true }),
-    db.collection('payments').createIndex({ orderId: 1 }, { name: 'payments_order_idx' }),
-    db.collection('reviews').createIndex({ orderId: 1 }, { name: 'reviews_order_uidx', unique: true }),
-    db.collection('reviews').createIndex({ sellerId: 1, createdAt: -1 }, { name: 'reviews_seller_created_idx' }),
-    db.collection('sellerApplications').createIndex({ userId: 1, status: 1 }, { name: 'seller_applications_user_status_idx' }),
-    db.collection('sellerApplications').createIndex({ status: 1, createdAt: -1 }, { name: 'seller_applications_status_created_idx' }),
+    safeCreateIndex(db, 'users', { role: 1, sellerStatus: 1 }, { name: 'users_role_seller_status_idx' }),
+    safeCreateIndex(db, 'categories', { isActive: 1, name: 1 }, { name: 'categories_active_name_idx' }),
+    // Case-insensitive unique category name so admins cannot create "Books" and "books".
+    safeCreateIndex(db, 'categories', { name: 1 }, { name: 'categories_name_uidx', unique: true, collation: { locale: 'en', strength: 2 } }),
+    safeCreateIndex(db, 'listings', { sellerId: 1, createdAt: -1 }, { name: 'listings_seller_created_idx' }),
+    safeCreateIndex(db, 'listings', { categoryId: 1, status: 1, createdAt: -1 }, { name: 'listings_category_status_created_idx' }),
+    safeCreateIndex(db, 'listings', { status: 1, isFeatured: -1, createdAt: -1 }, { name: 'listings_status_featured_created_idx' }),
+    safeCreateIndex(db, 'orders', { buyerId: 1, createdAt: -1 }, { name: 'orders_buyer_created_idx' }),
+    safeCreateIndex(db, 'orders', { sellerId: 1, createdAt: -1 }, { name: 'orders_seller_created_idx' }),
+    safeCreateIndex(db, 'orders', { listingId: 1 }, { name: 'orders_listing_idx' }),
+    safeCreateIndex(db, 'payments', { transactionId: 1 }, { name: 'payments_transaction_uidx', unique: true }),
+    safeCreateIndex(db, 'payments', { orderId: 1 }, { name: 'payments_order_idx' }),
+    safeCreateIndex(db, 'reviews', { orderId: 1 }, { name: 'reviews_order_uidx', unique: true }),
+    safeCreateIndex(db, 'reviews', { sellerId: 1, createdAt: -1 }, { name: 'reviews_seller_created_idx' }),
+    // Only one pending seller application per user at a time.
+    safeCreateIndex(db, 'sellerApplications', { userId: 1, status: 1 }, { name: 'seller_applications_user_status_idx', unique: true, partialFilterExpression: { status: 'pending' } }),
+    safeCreateIndex(db, 'sellerApplications', { status: 1, createdAt: -1 }, { name: 'seller_applications_status_created_idx' }),
+    safeCreateIndex(db, 'notifications', { userId: 1, createdAt: -1 }, { name: 'notifications_user_created_idx' }),
+    safeCreateIndex(db, 'notifications', { userId: 1, read: 1 }, { name: 'notifications_user_read_idx' }),
+    // TTL index so stale rate-limit windows are reclaimed automatically.
+    safeCreateIndex(db, 'rateLimits', { expiresAt: 1 }, { name: 'rateLimits_expires_ttl', expireAfterSeconds: 0 }),
   ]);
 }

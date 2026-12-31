@@ -10,6 +10,7 @@ import sellerApplicationRoute from '../modules/seller-application';
 import sellerReviewRoute from '../modules/seller-reviews';
 import adminRoute from '../modules/admin';
 import assistantRoute from '../modules/assistant';
+import notificationRoute from '../modules/notifications';
 
 const router = Router();
 
@@ -21,15 +22,19 @@ router.use('/order', authMiddleware);
 router.use('/payment', authMiddleware);
 router.use('/review', authMiddleware);
 router.use('/seller-application', authMiddleware);
+router.use('/seller-reviews', authMiddleware);
 router.use('/admin', authMiddleware);
 
 // Public routes - no auth required (listing and category are publicly browsable)
-// optionalAuthMiddleware attaches req.user when a seller session exists so
-// sellers can see their own listings (all statuses) while visitors only see approved.
+// optionalAuthMiddleware attaches req.user when a valid session exists so
+// sellers can see their own listings (all statuses) and admins can see
+// inactive categories, while visitors only see public data.
 router.use('/listing', optionalAuthMiddleware);
+router.use('/category', optionalAuthMiddleware);
 router.use('/category', categoryRoute);
 router.use('/listing', listingRoute);
 router.use('/assistant', assistantRoute);
+router.use('/notifications', notificationRoute);
 
 router.use('/user', userRoute);
 router.use('/order', orderRoute);

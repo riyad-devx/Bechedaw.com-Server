@@ -97,13 +97,13 @@ router.get('/seller/analytics', requireApprovedSeller, async (req, res) => {
         { $match: { sellerId: sellerObjectId, paymentStatus: 'paid', createdAt: { $type: 'date' } } },
         {
           $group: {
-            _id: { $dateToString: { format: '%Y-%m', date: '$createdAt' } },
+            _id: { $dateTrunc: { date: '$createdAt', unit: 'month' } },
             revenue: { $sum: { $ifNull: ['$amount', 0] } },
             orders: { $sum: 1 },
           },
         },
-        { $sort: { _id: 1 } },
-        { $project: { _id: 0, month: '$_id', revenue: 1, orders: 1 } },
+        { $sort: { month: 1 } },
+        { $project: { _id: 0, month: { $dateToString: { format: '%Y-%m', date: '$_id' } }, revenue: 1, orders: 1 } },
       ]).toArray(),
     ]);
 
@@ -283,6 +283,15 @@ router.patch('/:id/status', async (req, res) => {
       });
     }
 
+    // Refunds must go through the admin refund endpoint (Stripe-verified) to
+    // keep order status, payment status, and payment records consistent.
+    if (nextStatus === 'refunded') {
+      return res.status(409).json({
+        success: false,
+        message: 'Use the admin refund endpoint to refund a paid order',
+      });
+    }
+
     if (!isAdmin) {
       const payment = await db.collection('payments').findOne({ orderId: order._id });
       const isPaid = order.paymentStatus === 'paid' || payment?.status === 'paid';
@@ -300,9 +309,17 @@ router.patch('/:id/status', async (req, res) => {
       }
     }
 
+    // Keep order.status and order.paymentStatus consistent: a delivered order
+    // must be paid. Seller/buyer flows already enforce this; here we make the
+    // admin path consistent too.
+    const updateFields: Record<string, unknown> = { status: nextStatus, updatedAt: new Date() };
+    if (nextStatus === 'delivered') {
+      updateFields.paymentStatus = 'paid';
+    }
+
     const result = await db.collection('orders').updateOne(
       { _id: order._id, status: order.status },
-      { $set: { status: nextStatus, updatedAt: new Date() } },
+      { $set: updateFields }
     );
     if (result.matchedCount === 0) {
       return res
@@ -312,7 +329,7 @@ router.patch('/:id/status', async (req, res) => {
     const updatedOrder = await db.collection('orders').findOne({ _id: order._id });
     return res.json({ success: true, data: { order: updatedOrder } });
   } catch (e) {
-    return res.status(500).json({ success: false, message: (e as Error).message });
+    return res.status(500).json({ success: false, message: 'Failed to update order status' });
   }
 });
 

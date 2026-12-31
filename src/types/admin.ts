@@ -4,8 +4,14 @@ export interface AdminOverview {
   totalListings: number
   totalOrders: number
   totalRevenue: number
+  pendingSellerApplications: number
   monthlyListings: Array<{ month: string; count: number }>
   monthlyOrders: Array<{ month: string; count: number }>
+  monthlyRevenue: Array<{ month: string; revenue: number }>
+  listingStatusDistribution: Array<{ status: string; count: number }>
+  orderStatusDistribution: Array<{ status: string; count: number }>
+  popularCategories: Array<{ categoryId: string; name: string; count: number }>
+  sellerApprovalTrends: Array<{ month: string; status: string; count: number }>
 }
 
 export interface AdminUser {
@@ -52,6 +58,7 @@ export interface AdminListing {
   status: string
   isFeatured: boolean
   views: number
+  images?: string[]
   createdAt: Date
 }
 

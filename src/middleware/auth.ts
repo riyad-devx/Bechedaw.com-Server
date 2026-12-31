@@ -20,6 +20,51 @@ declare global {
   }
 }
 
+// ---------------------------------------------------------------------------
+// JWKS cache (with short TTL) to avoid a remote fetch on every authenticated
+// request. Vercel/serverless instances do not share memory, so this is a
+// per-instance cache. A production deployment should back this with Redis/KV
+// via RATE_LIMIT_STORE_URL if cross-instance consistency is required.
+// ---------------------------------------------------------------------------
+type CachedJwk = { jwk: Record<string, unknown>; expiresAt: number }
+const jwksCache = new Map<string, CachedJwk>()
+const JWKS_TTL_MS = 5 * 60 * 1000 // 5 minutes
+
+async function fetchJwks(): Promise<{ keys?: Array<Record<string, unknown>> } | null> {
+  try {
+    const jwksUrl = new URL('/api/auth/jwks', env.betterAuthUrl)
+    const response = await fetch(jwksUrl, { signal: AbortSignal.timeout(5000) })
+    if (!response.ok) return null
+    return (await response.json()) as { keys?: Array<Record<string, unknown>> }
+  } catch {
+    return null
+  }
+}
+
+function getCachedJwk(kid: string): Record<string, unknown> | null {
+  const entry = jwksCache.get(kid)
+  if (!entry || Date.now() > entry.expiresAt) {
+    jwksCache.delete(kid)
+    return null
+  }
+  return entry.jwk
+}
+
+function setCachedJwk(kid: string, jwk: Record<string, unknown>): void {
+  jwksCache.set(kid, { jwk, expiresAt: Date.now() + JWKS_TTL_MS })
+}
+
+async function resolveJwk(kid: string): Promise<Record<string, unknown> | null> {
+  const cached = getCachedJwk(kid)
+  if (cached) return cached
+
+  const jwks = await fetchJwks()
+  const key = jwks?.keys?.find((k) => k.kid === kid)
+  if (!key || key.kty !== 'OKP' || key.crv !== 'Ed25519') return null
+  setCachedJwk(kid, key)
+  return key
+}
+
 export async function verifyAuthToken(
   token: string
 ): Promise<AuthUser | null> {
@@ -32,16 +77,11 @@ export async function verifyAuthToken(
       alg?: unknown
       kid?: unknown
     }
+    // Reject alg: none and any non-EdDSA token up front.
     if (header.alg !== 'EdDSA' || typeof header.kid !== 'string') return null
 
-    const jwksUrl = new URL('/api/auth/jwks', env.betterAuthUrl)
-    const jwksResponse = await fetch(jwksUrl, { signal: AbortSignal.timeout(5000) })
-    if (!jwksResponse.ok) return null
-    const jwks = (await jwksResponse.json()) as {
-      keys?: Array<Record<string, unknown> & { kid?: string }>
-    }
-    const jwk = jwks.keys?.find((key) => key.kid === header.kid)
-    if (!jwk || jwk.kty !== 'OKP' || jwk.crv !== 'Ed25519') return null
+    const jwk = await resolveJwk(header.kid)
+    if (!jwk) return null
 
     const publicKey = crypto.createPublicKey({ key: jwk, format: 'jwk' })
     const valid = crypto.verify(
@@ -73,6 +113,8 @@ export async function verifyAuthToken(
       !audience.includes('bechedaw-server')
     ) return null
 
+    // Role and status are always loaded authoritatively from MongoDB; client
+    // supplied token claims are never trusted for authorization decisions.
     if (!ObjectId.isValid(payload.sub)) return null
     const account = await (await getDatabase()).collection('users').findOne(
       { _id: new ObjectId(payload.sub) },
@@ -88,6 +130,25 @@ export async function verifyAuthToken(
     }
   } catch {
     return null
+  }
+}
+
+/**
+ * Validates auth-critical environment configuration at startup.
+ * Throws a descriptive error if required values are missing so the process
+ * fails fast instead of failing silently on every request.
+ */
+export function validateAuthEnv(): void {
+  const missing: string[] = []
+  if (!env.betterAuthUrl) missing.push('BETTER_AUTH_URL')
+  try {
+    new URL(env.betterAuthUrl)
+  } catch {
+    missing.push('BETTER_AUTH_URL (must be a valid URL)')
+  }
+  if (!process.env.BETTER_AUTH_SECRET) missing.push('BETTER_AUTH_SECRET')
+  if (missing.length > 0) {
+    throw new Error(`Missing auth configuration: ${missing.join(', ')}`)
   }
 }
 
@@ -224,7 +285,7 @@ export function optionalAuthMiddleware(
 ) {
   void resolveRequestUser(req)
     .then((user) => {
-      if (user) req.user = user
+      if (user && !user.isBanned) req.user = user
       next()
     })
     .catch(() => {
@@ -245,6 +306,11 @@ export function requireApprovedSeller(
       .status(401)
       .json({ success: false, message: 'Authentication required' })
   }
+  if (req.user.isBanned) {
+    return res
+      .status(403)
+      .json({ success: false, message: 'This account is not allowed to access the platform' })
+  }
   if (req.user.role !== 'seller' || req.user.sellerStatus !== 'approved') {
     return res
       .status(403)
@@ -264,6 +330,11 @@ export function requireAdmin(
     return res
       .status(401)
       .json({ success: false, message: 'Authentication required' })
+  }
+  if (req.user.isBanned) {
+    return res
+      .status(403)
+      .json({ success: false, message: 'This account is not allowed to access the platform' })
   }
   if (req.user.role !== 'admin') {
     return res.status(403).json({ success: false, message: 'Admin access required' })

@@ -1,8 +1,10 @@
-import { Router } from 'express';
+import { Router, type Response } from 'express';
 import { ObjectId } from 'mongodb';
 import type { Db } from 'mongodb';
 import { getDatabase } from '../../config/db';
 import { requireAdmin } from '../../middleware/auth';
+import { createRefund, getCheckoutSessionPaymentIntent } from '../../config/stripe';
+import { createNotification, type NotificationType } from '../notifications';
 import type {
   AdminOverview,
   AdminUser,
@@ -168,23 +170,35 @@ router.get('/overview', async (req, res) => {
           { $match: { createdAt: { $type: 'date' } } },
           {
             $group: {
-              _id: { $dateToString: { format: '%Y-%m', date: '$createdAt' } },
+              _id: { $dateTrunc: { date: '$createdAt', unit: 'month' } },
               count: { $sum: 1 },
             },
           },
-          { $sort: { _id: 1 } },
-          { $project: { _id: 0, month: '$_id', count: 1 } },
+          {
+            $project: {
+              _id: 0,
+              month: { $dateToString: { format: '%Y-%m', date: '$_id' } },
+              count: 1,
+            },
+          },
+          { $sort: { month: 1 } },
         ]).toArray(),
         db.collection('orders').aggregate([
           { $match: { createdAt: { $type: 'date' } } },
           {
             $group: {
-              _id: { $dateToString: { format: '%Y-%m', date: '$createdAt' } },
+              _id: { $dateTrunc: { date: '$createdAt', unit: 'month' } },
               count: { $sum: 1 },
             },
           },
-          { $sort: { _id: 1 } },
-          { $project: { _id: 0, month: '$_id', count: 1 } },
+          {
+            $project: {
+              _id: 0,
+              month: { $dateToString: { format: '%Y-%m', date: '$_id' } },
+              count: 1,
+            },
+          },
+          { $sort: { month: 1 } },
         ]).toArray(),
       ]);
 
@@ -244,17 +258,17 @@ router.get('/overview', async (req, res) => {
         {
           $group: {
             _id: {
-              month: { $dateToString: { format: '%Y-%m', date: '$createdAt' } },
+              month: { $dateTrunc: { date: '$createdAt', unit: 'month' } },
               status: '$status',
             },
             count: { $sum: 1 },
           },
         },
-        { $sort: { '_id.month': 1, '_id.status': 1 } },
+        { $sort: { month: 1, '_id.status': 1 } },
         {
           $project: {
             _id: 0,
-            month: '$_id.month',
+            month: { $dateToString: { format: '%Y-%m', date: '$_id.month' } },
             status: { $ifNull: ['$_id.status', 'unknown'] },
             count: 1,
           },
@@ -717,7 +731,10 @@ router.get('/orders/:id', async (req, res) => {
 });
 
 // PATCH /api/admin/orders/:id - admin order status update (used to handle refund requests)
-router.patch('/orders/:id', async (req, res) => {
+// PATCH /api/admin/orders/:id - admin order status update.
+// Refunds are processed through the Stripe Refund API using the stored payment
+// reference; the order is only marked refunded after Stripe confirms success.
+router.patch('/orders/:id', async (req: any, res: Response) => {
   try {
     const db = await getDatabase();
     if (!isValidId(req.params.id)) return res.status(400).json({ success: false, message: 'Invalid order id' });
@@ -733,6 +750,12 @@ router.patch('/orders/:id', async (req, res) => {
     }
 
     const newStatus = body.status as string;
+
+    // Refund flow: verified Stripe refund only, never DB-only.
+    if (newStatus === 'refunded') {
+      return handleAdminRefund(db, res, order);
+    }
+
     if (newStatus === 'cancelled' && order.paymentStatus === 'paid') {
       return res.status(409).json({
         success: false,
@@ -742,22 +765,11 @@ router.patch('/orders/:id', async (req, res) => {
 
     const now = new Date();
     const updateFields: Record<string, unknown> = { status: newStatus, updatedAt: now };
-    if (newStatus === 'refunded') updateFields.paymentStatus = 'refunded';
 
     await db.collection('orders').updateOne(
       { _id: order._id },
       { $set: updateFields }
     );
-
-    if (newStatus === 'refunded') {
-      const payment: any = await db.collection('payments').findOne({ orderId: order._id });
-      if (payment && asString(payment.status) !== 'refunded') {
-        await db.collection('payments').updateOne(
-          { _id: payment._id },
-          { $set: { status: 'refunded' } }
-        );
-      }
-    }
 
     if ((newStatus === 'refunded' || newStatus === 'cancelled') && order.listingId && ObjectId.isValid(order.listingId)) {
       const listingObjectId = new ObjectId(String(order.listingId));
@@ -778,9 +790,125 @@ router.patch('/orders/:id', async (req, res) => {
     const ref = await loadRefData(db);
     return res.json({ success: true, data: { order: toAdminOrder(updated, ref) } });
   } catch (e) {
-    return res.status(500).json({ success: false, message: (e as Error).message });
+    return res.status(500).json({ success: false, message: 'Failed to update order' });
   }
 });
+
+/**
+ * Process an admin-initiated refund through Stripe.
+ *
+ * Security rules:
+ * - Only paid orders can be refunded; never unpaid/failed payments.
+ * - The refund amount and Stripe reference come from server-side records,
+ *   never from the client.
+ * - The order is marked refunded only after Stripe confirms the refund.
+ * - Idempotency key prevents duplicate refunds on retry.
+ * - Refund failures leave order/payment state unchanged.
+ */
+async function handleAdminRefund(db: Db, res: Response, order: any): Promise<void> {
+  if (order.paymentStatus !== 'paid') {
+    res.status(409).json({ success: false, message: 'Only paid orders can be refunded' });
+    return;
+  }
+
+  const payment = await db.collection('payments').findOne({ orderId: order._id });
+  if (!payment) {
+    res.status(404).json({ success: false, message: 'Payment record not found' });
+    return;
+  }
+  if (asString(payment.status) === 'refunded' || payment.refundId) {
+    res.status(409).json({ success: false, message: 'Order is already refunded' });
+    return;
+  }
+  if (typeof payment.transactionId !== 'string' || !payment.transactionId) {
+    res.status(400).json({ success: false, message: 'Payment has no Stripe reference' });
+    return;
+  }
+
+  // Idempotency key derived from the order id keeps retries safe.
+  const idempotencyKey = `bechedaw-refund-${order._id.toString()}`;
+
+  // Resolve the PaymentIntent from the stored Stripe Checkout Session.
+  const paymentIntent = await getCheckoutSessionPaymentIntent(payment.transactionId);
+  if (!paymentIntent) {
+    res.status(502).json({ success: false, message: 'Could not verify Stripe payment session' });
+    return;
+  }
+
+  // Call Stripe Refund API. Nothing is marked refunded until Stripe confirms.
+  const refund = await createRefund(paymentIntent, idempotencyKey);
+  if (!refund || refund.status !== 'succeeded') {
+    res.status(502).json({ success: false, message: 'Stripe refund did not succeed' });
+    return;
+  }
+
+  const now = new Date();
+  const refundAmount =
+    typeof refund.amount === 'number' && refund.amount > 0 ? refund.amount : Number(order.amount) || 0;
+
+  // Persist refund details from server-side / Stripe values only.
+  await db.collection('payments').updateOne(
+    { _id: payment._id },
+    {
+      $set: {
+        status: 'refunded',
+        refundId: refund.id,
+        refundAmount,
+        refundStatus: refund.status,
+        refundedAt: now,
+        updatedAt: now,
+        gatewayResponse: {
+          ...(payment.gatewayResponse || {}),
+          refundId: refund.id,
+          refundAmount,
+          refundStatus: refund.status,
+          refundedAt: now.toISOString(),
+        },
+      },
+    }
+  );
+
+  // Mark the order refunded only after Stripe confirms success.
+  await db.collection('orders').updateOne(
+    { _id: order._id },
+    { $set: { status: 'refunded', paymentStatus: 'refunded', updatedAt: now } }
+  );
+
+  // Restore the listing to approved when no other active orders remain.
+  if (order.listingId && ObjectId.isValid(order.listingId)) {
+    const listingObjectId = new ObjectId(String(order.listingId));
+    const otherActiveOrders = await db.collection('orders').countDocuments({
+      listingId: listingObjectId,
+      _id: { $ne: order._id },
+      status: { $nin: ['cancelled', 'refunded'] },
+    });
+    if (otherActiveOrders === 0) {
+      await db.collection('listings').updateOne(
+        { _id: listingObjectId, status: 'sold' },
+        { $set: { status: 'approved', updatedAt: now } }
+      );
+    }
+  }
+
+  // Notify the buyer (server-determined recipient). Never fail the refund on
+  // notification error.
+  try {
+    const buyerId = String(order.buyerId);
+    await createNotification({
+      userId: buyerId,
+      type: 'refund_successful',
+      title: 'Order refunded',
+      message: `Your order (${String(order.amount)}) has been refunded.`,
+      link: `/orders/${order._id.toString()}`,
+    });
+  } catch {
+    // Notification failure must not roll back a successful refund.
+  }
+
+  const updated: any = await db.collection('orders').findOne({ _id: order._id });
+  const ref = await loadRefData(db);
+  res.json({ success: true, data: { order: toAdminOrder(updated, ref), refundId: refund.id } });
+}
 
 // GET /api/admin/transactions
 router.get('/transactions', async (req, res) => {

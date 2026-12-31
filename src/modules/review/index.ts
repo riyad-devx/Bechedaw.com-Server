@@ -19,15 +19,26 @@ router.post('/', async (req, res) => {
     if (!userId || !ObjectId.isValid(userId)) {
       return res.status(401).json({ success: false, message: 'Authentication required' });
     }
-    if (!ObjectId.isValid(String(orderId))) {
+    if (typeof orderId !== 'string' || !ObjectId.isValid(orderId)) {
       return res.status(400).json({ success: false, message: 'Invalid order id' });
     }
-    if (!Number.isInteger(rating) || typeof rating !== 'number' || rating < 1 || rating > 5 || typeof comment !== 'string') {
-      return res.status(400).json({ success: false, message: 'Rating must be 1–5 and comment must be text' });
+    if (
+      typeof rating !== 'number' ||
+      !Number.isInteger(rating) ||
+      rating < 1 ||
+      rating > 5 ||
+      typeof comment !== 'string' ||
+      !comment.trim()
+    ) {
+      return res.status(400).json({ success: false, message: 'Rating must be an integer 1–5 and comment must be non-empty text' });
+    }
+    const trimmedComment = comment.trim();
+    if (trimmedComment.length > 1000) {
+      return res.status(400).json({ success: false, message: 'Comment must be 1000 characters or fewer' });
     }
 
     const db = await getDatabase();
-    const orderObjectId = new ObjectId(String(orderId));
+    const orderObjectId = new ObjectId(orderId);
     const order = await db.collection('orders').findOne({
       _id: orderObjectId,
       buyerId: new ObjectId(userId),
@@ -36,6 +47,9 @@ router.post('/', async (req, res) => {
     if (!order) {
       return res.status(403).json({ success: false, message: 'A review is available only for your delivered orders' });
     }
+    if (!ObjectId.isValid(order.sellerId) || !ObjectId.isValid(order.listingId)) {
+      return res.status(409).json({ success: false, message: 'Order is missing seller or listing information' });
+    }
     if (await db.collection('reviews').findOne({ orderId: orderObjectId })) {
       return res.status(409).json({ success: false, message: 'This order already has a review' });
     }
@@ -43,10 +57,10 @@ router.post('/', async (req, res) => {
     const review = {
       orderId: orderObjectId,
       reviewerId: new ObjectId(userId),
-      sellerId: order.sellerId,
-      listingId: order.listingId,
+      sellerId: new ObjectId(String(order.sellerId)),
+      listingId: new ObjectId(String(order.listingId)),
       rating,
-      comment: comment.trim(),
+      comment: trimmedComment,
       createdAt: new Date(),
     };
     const result = await db.collection('reviews').insertOne(review);

@@ -21,6 +21,19 @@ function isValidHttpUrl(value: string): boolean {
   }
 }
 
+// Profile images must be uploaded through Bechedaw's ImgBB pipeline (the same
+// host restriction used at signup) so arbitrary or dangerous schemes are
+// never stored on user profiles.
+function isAllowedProfileImageHost(value: string): boolean {
+  if (!isValidHttpUrl(value)) return false;
+  try {
+    const hostname = new URL(value).hostname;
+    return hostname === 'i.ibb.co' || hostname.endsWith('.ibb.co');
+  } catch {
+    return false;
+  }
+}
+
 router.get('/profile', async (req, res) => {
   try {
     const db = await getDatabase();
@@ -107,8 +120,11 @@ router.patch('/profile', async (req, res) => {
         return res.status(400).json({ success: false, message: 'Profile image must be at most 500 characters' });
       }
       const imageValue = body.image.trim();
-      if (imageValue && !isValidHttpUrl(imageValue)) {
-        return res.status(400).json({ success: false, message: 'Profile image must be a valid http(s) URL' });
+      if (imageValue && !isAllowedProfileImageHost(imageValue)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Profile image must be uploaded through Bechedaw (ImgBB) and use https.',
+        });
       }
       update.profileImage = imageValue;
       hasField = true;

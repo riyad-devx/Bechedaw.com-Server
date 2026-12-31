@@ -70,7 +70,9 @@ router.get('/', async (req, res) => {
       }
       query.sellerId = new ObjectId(req.user.id);
     } else {
-      query.status = 'approved';
+      // Both 'approved' and 'active' are publicly purchasable statuses. Keep
+      // public browse consistent with listing detail and checkout eligibility.
+      query.status = { $in: ['approved', 'active'] };
       if (sellerIdQuery) {
         if (!ObjectId.isValid(sellerIdQuery)) {
           return res.status(400).json({ success: false, message: 'Invalid seller id' });
@@ -238,7 +240,7 @@ router.get('/:id', async (req, res) => {
 
     const similarListings = await db.collection('listings')
       .find({
-        status: 'approved',
+        status: { $in: ['approved', 'active'] },
         categoryId: listing.categoryId,
         _id: { $ne: listing._id },
       })
@@ -310,7 +312,11 @@ router.post('/', requireApprovedSeller, async (req, res) => {
     if (!location) return res.status(400).json({ success: false, message: 'Location is required.' });
     if (location.length > 120) return res.status(400).json({ success: false, message: 'Location must be 120 characters or fewer.' });
 
-    const parsedImages = parseImages(body.images === undefined ? [] : body.images);
+    const rawImages = body.images;
+    if (!Array.isArray(rawImages) || rawImages.length === 0) {
+      return res.status(400).json({ success: false, message: 'At least one listing image is required.' });
+    }
+    const parsedImages = parseImages(rawImages);
     if ('error' in parsedImages) {
       return res.status(400).json({ success: false, message: parsedImages.error });
     }

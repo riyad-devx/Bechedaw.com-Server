@@ -53,9 +53,13 @@ router.post('/', async (req, res) => {
       businessDescription?: unknown;
       nidOrDocument?: unknown;
     };
-    if (typeof businessName !== 'string' || !businessName.trim() ||
-        typeof businessDescription !== 'string' || typeof nidOrDocument !== 'string' || !nidOrDocument.trim()) {
-      return res.status(400).json({ success: false, message: 'Business name, description, and supporting document are required' });
+    if (typeof businessName !== 'string' || !businessName.trim() || businessName.trim().length > 120 ||
+        typeof businessDescription !== 'string' || !businessDescription.trim() || businessDescription.trim().length > 1000 ||
+        typeof nidOrDocument !== 'string' || !nidOrDocument.trim() || nidOrDocument.trim().length > 500) {
+      return res.status(400).json({
+        success: false,
+        message: 'Business name (max 120), description (max 1000), and supporting document (max 500) are required',
+      });
     }
 
     const db = await getDatabase();

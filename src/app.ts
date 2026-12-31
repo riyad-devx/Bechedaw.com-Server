@@ -18,11 +18,20 @@ app.use(
     credentials: true,
   })
 );
+
 // Stripe webhook signature verification requires the exact raw request body.
-app.use('/api/payment/webhook', express.raw({ type: 'application/json' }));
+app.use('/payment/webhook', express.raw({ type: 'application/json' }));
+
 app.use(express.json());
 app.use(logger);
-app.use('/api', apiRoutes);
+
+// API routes without the /api prefix
+app.use('', apiRoutes);
+
+app.get('/', (_req, res) => {
+  res.json({ status: 'server is running' });
+});
+
 app.use(errorHandler);
 
 export default app;
